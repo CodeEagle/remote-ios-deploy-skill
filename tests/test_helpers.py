@@ -1,4 +1,5 @@
 import asyncio
+from datetime import datetime, timezone
 import importlib.util
 import json
 import os
@@ -172,10 +173,97 @@ class TunnelWatchdogTests(unittest.TestCase):
     """Renew once when observed tunnel activity goes quiet, never for pure idle."""
 
     @staticmethod
-    def _load_auto():
+    def _load_auto(**overrides):
         env = {**os.environ, 'PHONE': 'fd00:dead:beef::1', 'LOCAL_IP': '127.0.0.1'}
+        env.update(overrides)
         with mock.patch.dict(os.environ, env):
             return module('bridge-auto')
+
+    def test_custom_control_port_is_probed_relayed_and_advertised(self):
+        auto = self._load_auto(CONTROL_PORT='50645')
+        br = auto.Bridge()
+        with mock.patch.object(auto.socket, 'create_connection') as connect, \
+             mock.patch.object(auto.shutil, 'which', return_value='socat'), \
+             mock.patch.object(br, '_clear_orphan_listeners'), \
+             mock.patch.object(br, '_spawn') as spawn:
+            self.assertTrue(auto.probe_control(50645))
+            br.up(auto.CONTROL_PORT)
+            br.publish()
+        connect.assert_called_once_with((auto.PHONE, 50645), timeout=5)
+        self.assertIn('TCP4-LISTEN:50645', spawn.call_args_list[0].args[0][1])
+        self.assertIn('UDP4-LISTEN:50645', spawn.call_args_list[1].args[0][1])
+        self.assertEqual(spawn.call_args_list[2].args[0][5], '50645')
+
+    def test_discovery_requires_live_bonjour_and_the_paired_udid(self):
+        udid = '00000000-0123456789ABCDEF'
+        auto = self._load_auto(BONJOUR_SSH_HOST='trusted-mac', DEVICE_UDID=udid)
+        instance = '11111111-2222-3333-4444-555555555555'
+        unrelated = 'AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE'
+        zone = (
+            f'{instance}._remotepairing._tcp SRV 0 0 50645 phone.local.\n'
+            f'{unrelated}._remotepairing._tcp SRV 0 0 50999 other.local.\n'
+        )
+        history = (
+            f'Resolved bonjour advert {instance} to identity associated with udid {udid}\n'
+            f'Resolved bonjour advert {unrelated} to identity associated with udid 00000000-AAAAAAAAAAAAAAAA\n'
+        )
+        record = (
+            f'{instance}._remotepairing._tcp.local. can be reached at phone.local.:50645 (interface 16)\n'
+            f' identifier={instance} authTag=example ver=26 minVer=8 flags=0\n'
+        )
+        with mock.patch.object(auto, '_helper_dns', side_effect=[zone, record]) as dns, \
+             mock.patch.object(auto, '_helper_output', return_value=history), \
+             mock.patch.object(auto, 'probe_control', return_value=True) as probe:
+            endpoint = auto.discover_control()
+        self.assertEqual(endpoint, auto.ControlEndpoint(50645, 'phone.local', instance, 'example', '26', '8', '0'))
+        probe.assert_called_once_with(50645)
+        dns.assert_called_with('-L', instance, '_remotepairing._tcp', 'local.')
+
+        with mock.patch.object(auto, '_helper_dns', return_value=zone), \
+             mock.patch.object(auto, '_helper_output', return_value=history), \
+             mock.patch.object(auto, 'probe_control', return_value=False) as probe:
+            self.assertIsNone(auto.discover_control())
+        probe.assert_called_once_with(50645)
+
+        with mock.patch.object(auto, '_helper_dns', side_effect=[zone, record]), \
+             mock.patch.object(auto, '_helper_output', return_value=''), \
+             mock.patch.object(auto.subprocess, 'run', return_value=mock.Mock(
+                 returncode=0, stdout=history)) as local_log, \
+             mock.patch.object(auto, 'probe_control', return_value=True):
+            self.assertEqual(auto.discover_control(), endpoint)
+        self.assertIn('3d', local_log.call_args.args[0])
+
+    def test_prefetched_tunnel_extends_the_next_port_window(self):
+        auto = self._load_auto(PREFETCH='2')
+        br = auto.Bridge()
+        listener = mock.Mock()
+        listener.poll.return_value = None
+        with mock.patch.object(auto.shutil, 'which', return_value='socat'), \
+             mock.patch.object(br, '_clear_orphan_listeners'), \
+             mock.patch.object(br, '_spawn', return_value=listener) as spawn:
+            br.up(52004)
+            self.assertEqual(br.prefetched, {52005, 52006})
+            self.assertEqual(spawn.call_count, 6)
+            br.up(52005)
+            self.assertEqual(br.prefetched, {52006, 52007})
+            self.assertEqual(spawn.call_count, 8)
+
+    def test_cleanup_keeps_new_prefetch_after_long_idle(self):
+        auto = self._load_auto(IDLE_TTL='600')
+        br = auto.Bridge()
+        br.last_seen = {52005: 995.0, 52006: 100.0}
+        br.prefetched = set(br.last_seen)
+
+        async def busy_ports():
+            br.stopping = True
+            return set()
+
+        with mock.patch.object(auto.time, 'time', return_value=1000.0), \
+             mock.patch.object(auto.asyncio, 'sleep', new_callable=mock.AsyncMock), \
+             mock.patch.object(br, '_busy_ports', side_effect=busy_ports), \
+             mock.patch.object(br, 'down') as down:
+            asyncio.run(br.cleanup_loop())
+        down.assert_called_once_with(52006)
 
     def test_renew_advert_sigkills_a_live_publisher(self):
         auto = self._load_auto()
@@ -205,7 +293,14 @@ class TunnelWatchdogTests(unittest.TestCase):
         br.renew_advert()          # already exited: no-op, no exception
         self.assertIsNotNone(dead.returncode)
 
-    def _run_health(self, auto, br, ticks, probe=True):
+    @staticmethod
+    def _tunnel_event(timestamp, port=49999):
+        return json.dumps({
+            'timestamp': datetime.fromtimestamp(timestamp, timezone.utc).isoformat(),
+            'eventMessage': f"Got tunnel endpoint: '127.0.0.1%en1:{port}'",
+        })
+
+    def _run_health(self, auto, br, ticks, probe=True, *, poll=False, endpoints=()):
         # Exercise main's real condition without network, subprocesses or signals.
         clock = mock.Mock(return_value=1000.0)
         ticks = iter(ticks)
@@ -218,18 +313,24 @@ class TunnelWatchdogTests(unittest.TestCase):
                 else:
                     clock.return_value = tick
 
-        br.publisher = mock.Mock()
-        br.publisher.poll.return_value = None
-        br.poll_due = float('inf')
+        def publish_advert():
+            br.publisher = mock.Mock()
+            br.publisher.poll.return_value = None
+
+        if not poll:
+            br.poll_due = float('inf')
         with mock.patch.object(auto, 'Bridge', return_value=br), \
              mock.patch.object(auto.shutil, 'which', return_value='/mock/tool'), \
-             mock.patch.object(auto, 'probe_control', return_value=probe), \
+             mock.patch.object(auto, 'probe_control', return_value=probe,
+                               side_effect=None if isinstance(probe, bool) else probe), \
              mock.patch.object(auto.time, 'time', clock), \
              mock.patch.object(auto.asyncio, 'sleep', side_effect=sleep), \
              mock.patch.object(br, 'up') as up, \
              mock.patch.object(br, 'reap_dead') as reap, \
-             mock.patch.object(br, 'poll_endpoints', return_value=[]), \
-             mock.patch.object(br, 'publish') as publish, \
+             mock.patch.object(br, 'poll_endpoints', side_effect=lambda: list(endpoints)), \
+             mock.patch.object(br, 'sweep_tunnel_bands'), \
+             mock.patch.object(br, '_terminate'), \
+             mock.patch.object(br, 'publish', side_effect=publish_advert) as publish, \
              mock.patch.object(br, 'renew_advert') as renew, \
              mock.patch.object(br, 'watch', new_callable=mock.AsyncMock), \
              mock.patch.object(br, 'cleanup_loop', new_callable=mock.AsyncMock):
@@ -283,13 +384,14 @@ class TunnelWatchdogTests(unittest.TestCase):
         auto = self._load_auto()
         br = auto.Bridge()
         br.last_tunnel_activity = 0.0
-        # poll_endpoints() must refresh the clock whenever it finds a port.
-        with mock.patch.object(auto, 'subprocess') as sub:
-            sub.run.return_value.stdout = (
-                'Got tunnel endpoint: \'127.0.0.1%en1:49999\'')
-            ports = br.poll_endpoints()
-        self.assertEqual(ports, [49999])
-        self.assertGreater(br.last_tunnel_activity, 0.0)
+        br.control_ok = True
+        br.control_since = 1000.0
+        with mock.patch.object(auto.subprocess, 'run') as run, \
+             mock.patch.object(br, 'up') as up:
+            run.return_value.stdout = self._tunnel_event(1001.0)
+            br.bootstrap_tunnel()
+        up.assert_called_once_with(49999)
+        self.assertEqual(br.last_tunnel_activity, 1001.0)
         self.assertTrue(br.had_tunnel)
         self.assertTrue(br.ever_tunnel)
 
@@ -297,9 +399,13 @@ class TunnelWatchdogTests(unittest.TestCase):
         auto = self._load_auto()
         br = auto.Bridge()
         br.last_tunnel_activity = 0.0
+        br.control_ok = True
+        br.control_since = 1000.0
+        br.recovery_renew_due = 1120.0
 
         async def lines():
-            yield b"Got tunnel endpoint: '127.0.0.1%en1:49999'"
+            yield self._tunnel_event(999.0, 50640).encode()
+            yield self._tunnel_event(1001.0).encode()
             br.stopping = True
 
         proc = mock.Mock(stdout=lines())
@@ -311,6 +417,7 @@ class TunnelWatchdogTests(unittest.TestCase):
         self.assertGreater(br.last_tunnel_activity, 0.0)
         self.assertTrue(br.had_tunnel)
         self.assertTrue(br.ever_tunnel)
+        self.assertEqual(br.recovery_renew_due, 0.0)
 
     def test_no_retry_within_renew_window(self):
         auto = self._load_auto()
@@ -339,14 +446,13 @@ class TunnelWatchdogTests(unittest.TestCase):
         auto = self._load_auto()
         br = auto.Bridge()
         br.had_tunnel = False
+        br.control_ok = True
+        br.last_tunnel_activity = 999.0
         br.last_renew_time = 1000.0
         # A negotiated endpoint both rearms the watchdog and ends any retry
         # cycle, so a device that recovers stops being renewed.
-        with mock.patch.object(auto, 'subprocess') as sub:
-            sub.run.return_value.stdout = (
-                "Got tunnel endpoint: '127.0.0.1%en1:49999'")
-            ports = br.poll_endpoints()
-        self.assertEqual(ports, [49999])
+        self.assertFalse(br.note_tunnel_endpoint(1000.0, 49999))
+        self.assertTrue(br.note_tunnel_endpoint(1001.0, 49999))
         self.assertTrue(br.had_tunnel)
         self.assertEqual(br.last_renew_time, 0.0)
 
@@ -385,8 +491,87 @@ class TunnelWatchdogTests(unittest.TestCase):
         auto = self._load_auto()
         auto.IDLE_RENEW_TTL = 100.0
         br = auto.Bridge()
-        renew, _, _, _ = self._run_health(auto, br, [2000.0, 3000.0], probe=False)
+        renew, _, _, publish = self._run_health(auto, br, [2000.0, 3000.0], probe=False)
         renew.assert_not_called()
+        publish.assert_not_called()
+
+    def test_health_withdraws_offline_advert_and_republishes_on_recovery(self):
+        auto = self._load_auto()
+        auto.POLL_INTERVAL = 15.0
+        auto.POLL_DOWN_INTERVAL = 60.0
+        br = auto.Bridge()
+        probe = mock.Mock(side_effect=[True, True, False, False, True])
+        ticks = [1010.0, 1020.0, 1030.0, 1080.0, 1090.0, 1140.0, 1150.0]
+        renew, _, _, publish = self._run_health(auto, br, ticks, probe=probe, poll=True)
+        self.assertEqual(probe.call_count, 5)
+        self.assertEqual(publish.call_count, 2)
+        self.assertTrue(br.control_ok)
+        self.assertEqual(br.control_since, 1150.0)
+        renew.assert_not_called()
+
+    def test_bootstrap_retries_without_waiting_for_advert_renewal(self):
+        auto = self._load_auto()
+        br = auto.Bridge()
+        self._run_health(auto, br, [1000.0 + auto.BOOTSTRAP_RETRY])
+        self.assertEqual(br.bootstrap_retry, 1000.0 + 2 * auto.BOOTSTRAP_RETRY)
+
+    def test_old_endpoint_does_not_stop_retries_after_phone_recovers(self):
+        auto = self._load_auto(RECOVERY_RENEW_DELAY='120')
+        br = auto.Bridge()
+        br.ever_tunnel = True
+        probe = mock.Mock(side_effect=[True, True, False, True] + [True] * 5)
+        renew, up, _, publish = self._run_health(
+            auto, br, [1010.0, 1030.0, 1090.0, 1110.0, 1200.0, 1210.0, 1820.0],
+            probe=probe, poll=True, endpoints=[(990.0, 50640)],
+        )
+        up.assert_any_call(50640)
+        self.assertFalse(br.had_tunnel)
+        self.assertEqual(br.bootstrap_retry, 1840.0)
+        self.assertEqual(publish.call_count, 2)
+        self.assertEqual(renew.call_count, 2)
+
+    def test_health_switches_control_and_republishes_when_port_changes(self):
+        auto = self._load_auto(CONTROL_PORT='50645')
+        br = auto.Bridge()
+        br.last_seen = {50645: 1000.0, 52004: 1000.0}
+        endpoint = auto.ControlEndpoint(49152, 'phone.local', 'fresh-instance', 'example', '26', '8', '0')
+        probe = mock.Mock(side_effect=[True, False, True])
+        with mock.patch.object(auto, 'discover_control', return_value=endpoint) as discover, \
+             mock.patch.object(br, 'down') as down:
+            _, up, _, publish = self._run_health(auto, br, [1010.0, 1040.0], probe=probe, poll=True)
+        discover.assert_called_once_with()
+        self.assertEqual(probe.call_args_list, [mock.call(50645), mock.call(50645), mock.call(49152)])
+        down.assert_has_calls([mock.call(50645), mock.call(52004)])
+        up.assert_any_call(49152)
+        self.assertEqual(br.control, endpoint)
+        self.assertEqual(publish.call_count, 2)
+
+    def test_recovery_refreshes_bonjour_identity_on_the_same_port(self):
+        auto = self._load_auto()
+        br = auto.Bridge()
+        br.last_seen = {auto.CONTROL_PORT: 1000.0}
+        endpoint = br.control._replace(instance='fresh-instance', auth_tag='fresh-tag')
+        with mock.patch.object(auto, 'discover_control', side_effect=[None, endpoint]), \
+             mock.patch.object(br, 'down') as down:
+            _, _, _, publish = self._run_health(
+                auto, br, [1010.0, 1030.0, 1090.0],
+                probe=[True, True, False, True], poll=True,
+            )
+        down.assert_called_once_with(auto.CONTROL_PORT)
+        self.assertEqual(br.control, endpoint)
+        self.assertEqual(publish.call_count, 2)
+
+    def test_down_signals_the_relay_process_group(self):
+        auto = self._load_auto()
+        br = auto.Bridge()
+        listener = mock.Mock(pid=1234)
+        br.relays[(52004, 'TCP')] = listener
+        with mock.patch.object(auto.os, 'killpg') as kill_group, \
+             mock.patch.object(br, '_terminate') as terminate:
+            br.down(52004)
+        kill_group.assert_called_once_with(1234, auto.signal.SIGTERM)
+        terminate.assert_called_once_with(listener)
+        self.assertEqual(br.relays, {})
 
     def test_reap_dead_preserves_live_half(self):
         auto = self._load_auto()

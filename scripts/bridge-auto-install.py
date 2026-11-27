@@ -31,7 +31,8 @@ import uuid
 
 BRIDGE = "scripts/bridge-auto.py"
 LABEL = "com.remote-ios-deploy.bridge-auto"
-BRIDGE_ENVS = ("PHONE", "LOCAL_IP", "PREFETCH", "IDLE_TTL", "CLEAN_INTERVAL",
+BRIDGE_ENVS = ("PHONE", "CONTROL_PORT", "LOCAL_IP", "PREFETCH", "IDLE_TTL", "CLEAN_INTERVAL",
+               "BONJOUR_SSH_HOST", "DEVICE_UDID",
                "RP_INSTANCE", "RP_AUTHTAG", "RP_HOSTNAME", "RP_VER",
                "RP_MINVER", "RP_FLAGS")
 # socat lives in /opt/homebrew/bin, which launchd's default PATH omits.

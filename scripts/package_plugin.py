@@ -15,6 +15,9 @@ SKILL_FILES = (
     "references/validation.md",
     "references/web-distribution.md",
     "scripts/bridge.py",
+    "scripts/bridge-dynamic.py",
+    "scripts/bridge-auto.py",
+    "scripts/bridge-auto-install.py",
     "scripts/build_deploy.py",
 )
 

@@ -14,7 +14,7 @@ After that one-time step, this resident service needs only the overlay address
 the rest itself:
 
   * probes the phone's control port to confirm it is alive
-  * publishes the Bonjour proxy record with a self-generated identity
+  * publishes the Bonjour proxy record while the control port is reachable
   * lays the control relay and follows iOS 27's per-session tunnel-port drift
     (endpoint re-drifts ~every 33s, port counter +1), prefetching the next
     few ports so a relay is listening before remotepairingd connects
@@ -23,6 +23,9 @@ the rest itself:
 
 Environment:
   PHONE        required — the phone's overlay address (IPv4 or IPv6)
+  CONTROL_PORT optional — phone's Bonjour SRV port (default 49152)
+  BONJOUR_SSH_HOST / DEVICE_UDID
+               optional — trusted Mac on the phone's LAN and its paired iPhone UDID
   LOCAL_IP     optional — override the LAN IPv4 to bind and advertise on
   PREFETCH     optional — ports to pre-lay ahead of the drift (default 8)
   IDLE_TTL     optional — reap idle relays after N seconds (default 600)
@@ -38,9 +41,12 @@ authentication fails with generated values, capture the phone's real TXT and
 set RP_INSTANCE / RP_AUTHTAG.
 """
 import asyncio
+from datetime import datetime
 import ipaddress
+import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import socket
@@ -48,9 +54,15 @@ import subprocess
 import sys
 import time
 import uuid
+from typing import NamedTuple
 
 
-CONTROL_PORT = 49152
+try:
+    CONTROL_PORT = int(os.environ.get("CONTROL_PORT", "49152"))
+except ValueError:
+    raise SystemExit("CONTROL_PORT must be an integer from 1 to 65535") from None
+if not 1 <= CONTROL_PORT <= 65535:
+    raise SystemExit("CONTROL_PORT must be an integer from 1 to 65535")
 MIN_PORT, MAX_PORT = 49152, 65535
 PREFETCH = int(os.environ.get("PREFETCH", "8"))
 IDLE_TTL = float(os.environ.get("IDLE_TTL", "600"))
@@ -60,6 +72,7 @@ HEARTBEAT_INTERVAL = float(os.environ.get("HEARTBEAT_INTERVAL", "300"))
 POLL_INTERVAL = 15.0
 POLL_DOWN_INTERVAL = float(os.environ.get("POLL_DOWN_INTERVAL", "60"))
 BOOTSTRAP_RETRY = 20.0
+RECOVERY_RENEW_DELAY = float(os.environ.get("RECOVERY_RENEW_DELAY", "120"))
 POLL_LOOKBACK_START = 30
 POLL_LOOKBACK_MAX = 600
 TUNNEL_BANDS = [(49800, 50000), (55000, 55300)]
@@ -86,12 +99,6 @@ RENEW_RETRY = float(os.environ.get("RENEW_RETRY", "600"))
 # on reachability so an unreachable or unpaired device is not hammered, and
 # throttled by RENEW_RETRY.
 IDLE_RENEW_TTL = float(os.environ.get("IDLE_RENEW_TTL", "1800"))
-# A phone returning after hours of offline finds a record that never stopped
-# being published; remotepairingd does not re-browse it, so the device stays
-# "unavailable" in Xcode until the IDLE_RENEW_TTL stale timer eventually fires.
-# On the control False->True edge, renew once after this short window if no
-# tunnel endpoint appeared on its own; any endpoint activity disarms it.
-RECOVERY_RENEW_DELAY = float(os.environ.get("RECOVERY_RENEW_DELAY", "120"))
 
 
 def _local_lan_ipv4() -> str:
@@ -161,6 +168,10 @@ RP_AUTHTAG = os.environ.get("RP_AUTHTAG") or _random_auth_tag()
 RP_VER = os.environ.get("RP_VER", "26")
 RP_MINVER = os.environ.get("RP_MINVER", "8")
 RP_FLAGS = os.environ.get("RP_FLAGS", "0")
+BONJOUR_SSH_HOST = os.environ.get("BONJOUR_SSH_HOST")
+DEVICE_UDID = os.environ.get("DEVICE_UDID")
+if BONJOUR_SSH_HOST and not re.fullmatch(r"[0-9A-Fa-f-]{20,40}", DEVICE_UDID or ""):
+    raise SystemExit("BONJOUR_SSH_HOST requires a valid DEVICE_UDID")
 
 ENDPOINT_RE = re.compile(re.escape(LOCAL_IP) + r"(?:%[A-Za-z0-9]+)?:(\d+)")
 LOCAL_PORT_RE = re.compile(re.escape(LOCAL_IP) + r":(\d+)->")
@@ -182,12 +193,107 @@ def relay_command(port: int, protocol: str) -> list[str]:
             f"{protocol}:{target}"]
 
 
-def probe_control() -> bool:
+class ControlEndpoint(NamedTuple):
+    port: int
+    hostname: str
+    instance: str
+    auth_tag: str
+    version: str
+    min_version: str
+    flags: str
+
+
+def probe_control(port: int) -> bool:
     try:
-        with socket.create_connection((PHONE, CONTROL_PORT), timeout=5):
+        with socket.create_connection((PHONE, port), timeout=5):
             return True
     except OSError:
         return False
+
+
+def _helper_output(command: str) -> str:
+    return subprocess.check_output(
+        ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=4",
+         "-o", "ServerAliveInterval=2", "-o", "ServerAliveCountMax=2",
+         "--", BONJOUR_SSH_HOST, command],
+        text=True, errors="replace", stderr=subprocess.DEVNULL, timeout=12,
+    )
+
+
+def _helper_dns(*args: str) -> str:
+    # dns-sd stays running and buffers its output without a terminal.
+    command = shlex.join(["/usr/bin/dns-sd", *args])
+    script = f'{command} & pid=$!; sleep 3; kill "$pid"; wait "$pid"; exit 0'
+    return _helper_output("/usr/bin/script -q /dev/null /bin/sh -c " + shlex.quote(script))
+
+
+def _paired_instances(history: str) -> list[str]:
+    association = f"to identity associated with udid {DEVICE_UDID}"
+    matches = re.findall(
+        rf"Resolved bonjour advert ([0-9a-f-]{{36}}) {re.escape(association)}\b",
+        history, flags=re.IGNORECASE,
+    )
+    return list(dict.fromkeys(value.upper() for value in reversed(matches)))
+
+
+def discover_control() -> ControlEndpoint | None:
+    if not BONJOUR_SSH_HOST:
+        return None
+    try:
+        zone = _helper_dns("-Z", "_remotepairing._tcp", "local.")
+        records = {
+            instance.upper(): (int(port), hostname.rstrip("."))
+            for instance, port, hostname in re.findall(
+                r"^([0-9a-fA-F-]{36})\._remotepairing\._tcp\s+SRV\s+\d+\s+\d+\s+(\d+)\s+([\w.-]+)",
+                zone, flags=re.MULTILINE,
+            )
+            if 1 <= int(port) <= 65535
+        }
+        if not records:
+            return None
+        association = f"to identity associated with udid {DEVICE_UDID}"
+        predicate = f'process == "remotepairingd" AND eventMessage CONTAINS[c] "{association}"'
+        log_args = ["/usr/bin/log", "show", "--style", "compact", "--predicate", predicate]
+        instances = _paired_instances(_helper_output(shlex.join([*log_args, "--last", "10m"])))
+        if not any(instance in records for instance in instances):
+            history = subprocess.run(
+                [*log_args, "--last", "3d"], capture_output=True, text=True, timeout=12,
+            )
+            instances = _paired_instances(history.stdout) if history.returncode == 0 else []
+        rejected_ports = set()
+        for instance in instances:
+            if instance not in records:
+                continue
+            port, hostname = records[instance]
+            if port in rejected_ports:
+                continue
+            if not probe_control(port):
+                rejected_ports.add(port)
+                continue
+            record = _helper_dns("-L", instance, "_remotepairing._tcp", "local.")
+            resolved = re.search(r"can be reached at (\S+):(\d+) \(interface", record)
+            if not resolved or (int(resolved[2]), resolved[1].rstrip(".").lower()) != (port, hostname.lower()):
+                continue
+            txt = dict(re.findall(r"\b(identifier|authTag|ver|minVer|flags)=([^\s]+)", record))
+            if txt.get("identifier", "").upper() == instance and {"authTag", "ver", "minVer", "flags"} <= txt.keys():
+                return ControlEndpoint(port, hostname, instance, txt["authTag"], txt["ver"], txt["minVer"], txt["flags"])
+    except subprocess.CalledProcessError as error:
+        log(f"[discovery] helper query exited with status {error.returncode}")
+    except (OSError, subprocess.SubprocessError) as error:
+        log(f"[discovery] helper query failed ({type(error).__name__})")
+    return None
+
+
+def tunnel_endpoints(line: str) -> list[tuple[float, int]]:
+    try:
+        event = json.loads(line)
+        timestamp = datetime.fromisoformat(event["timestamp"])
+        message = event["eventMessage"]
+    except (ValueError, KeyError, TypeError):
+        return []
+    if timestamp.tzinfo is None or not isinstance(message, str):
+        return []
+    return [(timestamp.timestamp(), int(match[1])) for match in ENDPOINT_RE.finditer(message)]
 
 
 class Bridge:
@@ -205,10 +311,23 @@ class Bridge:
         self.control_ok = False
         self.ever_tunnel = False
         self.control_since = 0.0
-        self.recovery_renew_due = 0.0
-        self.lookback = POLL_LOOKBACK_START
+        self.lookback = POLL_LOOKBACK_MAX
         self.poll_due = 0.0
         self.bootstrap_retry = 0.0
+        self.recovery_renew_due = 0.0
+        self.control = ControlEndpoint(CONTROL_PORT, SPOOF_HOSTNAME, RP_INSTANCE,
+                                       RP_AUTHTAG, RP_VER, RP_MINVER, RP_FLAGS)
+
+    def replace_control(self, endpoint: ControlEndpoint) -> None:
+        self.unpublish()
+        if (endpoint.port, endpoint.instance.upper(), endpoint.auth_tag) != (
+            self.control.port, self.control.instance.upper(), self.control.auth_tag
+        ):
+            # Old control and data sockets can keep the previous RSD tunnel alive.
+            for port in list(self.last_seen):
+                self.down(port)
+        self.control = endpoint
+        self.up(endpoint.port)
 
     def _spawn(self, cmd: list[str]) -> subprocess.Popen:
         return subprocess.Popen(cmd, start_new_session=True)
@@ -216,12 +335,7 @@ class Bridge:
     @staticmethod
     def _terminate(child: subprocess.Popen,
                    *, sig: int = signal.SIGTERM, timeout: float = 5.0) -> None:
-        """Deliver a signal and wait for real exit.
-
-        socat fork children and `dns-sd -P` both re-parent away from their
-        original process group, so a group-wide killpg can silently miss them
-        and leave orphaned listeners / Bonjour records behind.
-        """
+        """Deliver a signal and wait for the tracked child to exit."""
         if child.poll() is not None:
             return
         try:
@@ -240,8 +354,16 @@ class Bridge:
             except subprocess.TimeoutExpired:
                 pass
 
+    def _terminate_relay(self, child: subprocess.Popen) -> None:
+        # Forked socat workers retain the session created by _spawn.
+        try:
+            os.killpg(child.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        self._terminate(child)
+
     def up(self, port: int, *, warmup: bool = False) -> None:
-        if not (MIN_PORT <= port <= MAX_PORT):
+        if port != self.control.port and not (MIN_PORT <= port <= MAX_PORT):
             return
         now = time.time()
         self.last_seen[port] = now
@@ -252,18 +374,18 @@ class Bridge:
             child = self.relays.get((port, protocol))
             if child is not None and child.poll() is not None:
                 self.relays.pop((port, protocol), None)
-        if (port, "TCP") in self.relays and (port, "UDP") in self.relays:
-            return
-        # Preserve any live half of the pair and replace only missing relays.
-        self._clear_orphan_listeners(port)
-        for protocol in ("TCP", "UDP"):
-            if (port, protocol) not in self.relays:
-                self.relays[(port, protocol)] = self._spawn(relay_command(port, protocol))
-        log(f"[relay:{'warmup' if warmup else 'dynamic'}] up {port} "
-              f"(TCP+UDP) -> [{PHONE}]:{port}")
-        if warmup:
-            self.prefetched.add(port)
-        elif port != CONTROL_PORT:
+        if (port, "TCP") not in self.relays or (port, "UDP") not in self.relays:
+            # Preserve a live half of the pair and replace only missing relays.
+            self._clear_orphan_listeners(port)
+            for protocol in ("TCP", "UDP"):
+                if (port, protocol) not in self.relays:
+                    self.relays[(port, protocol)] = self._spawn(relay_command(port, protocol))
+            log(f"[relay:{'warmup' if warmup else 'dynamic'}] up {port} "
+                  f"(TCP+UDP) -> [{PHONE}]:{port}")
+            if warmup:
+                self.prefetched.add(port)
+        if not warmup and port != self.control.port:
+            self.prefetched.discard(port)
             self.last_real = now
             for nxt in range(port + 1, port + 1 + PREFETCH):
                 self.up(nxt, warmup=True)
@@ -319,7 +441,7 @@ class Bridge:
         for protocol in ("TCP", "UDP"):
             child = self.relays.pop((port, protocol), None)
             if child is not None:
-                self._terminate(child)
+                self._terminate_relay(child)
         self.prefetched.discard(port)
         self.last_seen.pop(port, None)
         log(f"[relay] down {port} (idle)")
@@ -329,13 +451,13 @@ class Bridge:
             return
         if self.publisher is not None and self.publisher.poll() is None:
             return
+        endpoint = self.control
         self.publisher = self._spawn([
-            "dns-sd", "-P", RP_INSTANCE, "_remotepairing._tcp", "local",
-            str(CONTROL_PORT), SPOOF_HOSTNAME, LOCAL_IP,
-            f"identifier={RP_INSTANCE}", f"authTag={RP_AUTHTAG}",
-            f"ver={RP_VER}", f"minVer={RP_MINVER}", f"flags={RP_FLAGS}"])
-        log(f"[publish] {RP_INSTANCE} authTag={RP_AUTHTAG} "
-              f"@ {LOCAL_IP}:{CONTROL_PORT}")
+            "dns-sd", "-P", endpoint.instance, "_remotepairing._tcp", "local",
+            str(endpoint.port), endpoint.hostname, LOCAL_IP,
+            f"identifier={endpoint.instance}", f"authTag={endpoint.auth_tag}",
+            f"ver={endpoint.version}", f"minVer={endpoint.min_version}", f"flags={endpoint.flags}"])
+        log(f"[publish] {endpoint.instance} @ {LOCAL_IP}:{endpoint.port}")
 
     def renew_advert(self) -> None:
         """Force a Bonjour remove/add so remotepairingd re-discovers the device.
@@ -347,8 +469,13 @@ class Bridge:
         """
         if self.publisher is None or self.publisher.poll() is not None:
             return
-        self._terminate(self.publisher, sig=signal.SIGKILL)
+        self.unpublish()
         log("[publish] renewing advert to re-trigger discovery")
+
+    def unpublish(self) -> None:
+        if self.publisher is not None:
+            self._terminate(self.publisher, sig=signal.SIGKILL)
+            self.publisher = None
 
     def reap_dead(self) -> None:
         for key in list(self.relays):
@@ -363,49 +490,67 @@ class Bridge:
                     (port, "UDP") not in self.relays:
                 self.up(port)
 
-    def poll_endpoints(self) -> list[int]:
+    def note_tunnel_endpoint(self, timestamp: float, port: int) -> bool:
+        if (not self.control_ok or timestamp < self.control_since
+                or timestamp <= max(self.last_tunnel_activity, self.last_renew_time)
+                or port == self.control.port or not MIN_PORT <= port <= MAX_PORT):
+            return False
+        self.last_tunnel_activity = timestamp
+        self.had_tunnel = True
+        self.ever_tunnel = True
+        self.last_renew_time = 0.0
+        self.recovery_renew_due = 0.0
+        self.bootstrap_retry = 0.0
+        return True
+
+    def poll_endpoints(self) -> list[tuple[float, int]]:
         try:
             out = subprocess.run(
-                ["log", "show", "--last", f"{self.lookback}s", "--style", "compact",
-                 "--predicate", 'eventMessage CONTAINS "tunnel endpoint"'],
+                ["log", "show", "--last", f"{self.lookback}s", "--style", "ndjson",
+                 "--predicate", 'process == "remotepairingd" AND eventMessage CONTAINS "tunnel endpoint"'],
                 capture_output=True, text=True, timeout=30).stdout
         except (OSError, subprocess.SubprocessError):
             return []
-        ports = [int(m.group(1)) for m in ENDPOINT_RE.finditer(out)]
-        if ports:
-            self.last_tunnel_activity = time.time()
-            self.had_tunnel = True
-            self.ever_tunnel = True
-            self.last_renew_time = 0.0
-            self.recovery_renew_due = 0.0
-        self.lookback = POLL_LOOKBACK_START if ports else min(self.lookback * 2,
-                                                              POLL_LOOKBACK_MAX)
-        return ports
+        return [endpoint for line in out.splitlines() for endpoint in tunnel_endpoints(line)]
 
     def sweep_tunnel_bands(self) -> None:
         """Probe known bands so remotepairingd emits a tunnel-endpoint event."""
         for start, end in TUNNEL_BANDS:
             for port in range(start, end + 1, 64):
-                if port not in self.relays:
-                    self.up(port, warmup=True)
+                self.up(port, warmup=True)
+
+    def bootstrap_tunnel(self) -> None:
+        endpoints = [(timestamp, port) for timestamp, port in self.poll_endpoints()
+                     if port != self.control.port and MIN_PORT <= port <= MAX_PORT]
+        self.lookback = POLL_LOOKBACK_START
+        if endpoints:
+            timestamp, port = max(endpoints)
+            if self.note_tunnel_endpoint(timestamp, port):
+                self.up(port)
+                log(f"[bootstrap] current endpoint {port}")
+                return
+            if not self.bootstrap_retry:
+                self.up(port)
+                log(f"[bootstrap] prefetching from historical endpoint {port}")
+        if self.had_tunnel:
+            return
+        if not any(port != self.control.port for port in self.last_seen):
+            self.sweep_tunnel_bands()
+        self.bootstrap_retry = time.time() + BOOTSTRAP_RETRY
 
     async def watch(self) -> None:
         while not self.stopping:
             proc = await asyncio.create_subprocess_exec(
                 "log", "stream", "--style", "ndjson",
-                "--predicate", 'eventMessage CONTAINS "tunnel endpoint"',
+                "--predicate", 'process == "remotepairingd" AND eventMessage CONTAINS "tunnel endpoint"',
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL)
             self.log_proc = proc
             assert proc.stdout
             async for raw in proc.stdout:
-                for match in ENDPOINT_RE.finditer(raw.decode("utf-8", "replace")):
-                    self.last_tunnel_activity = time.time()
-                    self.had_tunnel = True
-                    self.ever_tunnel = True
-                    self.last_renew_time = 0.0
-                    self.recovery_renew_due = 0.0
-                    self.up(int(match.group(1)))
+                for timestamp, port in tunnel_endpoints(raw.decode("utf-8", "replace")):
+                    if self.note_tunnel_endpoint(timestamp, port):
+                        self.up(port)
             if not self.stopping:
                 log("[watch] log stream ended; restarting")
                 await asyncio.sleep(5)
@@ -429,9 +574,11 @@ class Bridge:
             busy = await self._busy_ports()
             now = time.time()
             for port in list(self.last_seen):
-                if port == CONTROL_PORT or port in busy:
+                if port == self.control.port or port in busy:
                     continue
-                base = self.last_real if port in self.prefetched else self.last_seen.get(port, now)
+                base = self.last_seen[port]
+                if port in self.prefetched:
+                    base = max(base, self.last_real)
                 if now - base > IDLE_TTL:
                     self.down(port)
 
@@ -445,10 +592,9 @@ class Bridge:
         # to finish the mDNS deregistration handshake, which then lingers on the
         # LAN as a stale _remotepairing._tcp publisher. SIGKILL lets mDNSResponder
         # reclaim the record through its client-death detection instead.
-        if self.publisher is not None:
-            self._terminate(self.publisher, sig=signal.SIGKILL)
+        self.unpublish()
         for child in self.relays.values():
-            self._terminate(child)
+            self._terminate_relay(child)
 
 
 def _resolve_log_path() -> None:
@@ -476,28 +622,25 @@ async def main() -> int:
     for sig in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(sig, bridge.stop)
 
-    bridge.control_ok = probe_control()
+    bridge.control_ok = await asyncio.to_thread(probe_control, bridge.control.port)
+    if bridge.stopping:
+        return 0
     bridge.control_since = time.time() if bridge.control_ok else 0.0
-    log(f"[probe] [{PHONE}]:{CONTROL_PORT} "
+    log(f"[probe] [{PHONE}]:{bridge.control.port} "
           f"{'OPEN' if bridge.control_ok else 'CLOSED'}")
     if not bridge.control_ok:
-        log("Control port closed: phone may be offline, not associated with "
-        "Wi-Fi, or the overlay route is down. Continuing to publish "
-        "anyway; it will connect when the phone becomes reachable.")
+        log("[health] waiting for the phone's control port before publishing")
 
     _resolve_log_path()
     rotate_log_if_needed()
-    bridge.up(CONTROL_PORT)
+    bridge.up(bridge.control.port)
     await asyncio.sleep(0.2)
+    if bridge.stopping:
+        return 0
     bridge.reap_dead()
-    ports = bridge.poll_endpoints()
-    if ports:
-        bridge.up(ports[-1])
-        log(f"[bootstrap] latest known endpoint {ports[-1]}")
-    else:
-        bridge.bootstrap_retry = time.time() + BOOTSTRAP_RETRY
-        log(f"[bootstrap] no endpoint yet; retry in {BOOTSTRAP_RETRY:.0f}s")
-    bridge.publish()
+    if bridge.control_ok:
+        bridge.bootstrap_tunnel()
+        bridge.publish()
 
     tasks = [asyncio.create_task(bridge.watch()),
              asyncio.create_task(bridge.cleanup_loop())]
@@ -517,11 +660,47 @@ async def main() -> int:
                 log("[heartbeat] "
                       f"control={bridge.control_ok} relays={len(relay_ports)} "
                       f"tunnel_activity={age}s_ago ever_tunnel={bridge.ever_tunnel}")
-            if bridge.publisher is not None and bridge.publisher.poll() is not None:
+            if now >= bridge.poll_due:
+                alive = await asyncio.to_thread(probe_control, bridge.control.port)
                 if bridge.stopping:
                     continue
-                log("[publish] dns-sd exited; restarting")
+                if not alive:
+                    bridge.unpublish()
+                if not alive or not bridge.control_ok:
+                    endpoint = await asyncio.to_thread(discover_control)
+                    if bridge.stopping:
+                        continue
+                    if endpoint is not None:
+                        if endpoint != bridge.control:
+                            log(f"[discovery] verified Bonjour record on port {endpoint.port}")
+                            bridge.replace_control(endpoint)
+                            bridge.control_ok = False
+                        alive = True
+                now = time.time()
+                bridge.poll_due = now + (POLL_INTERVAL if alive else POLL_DOWN_INTERVAL)
+                if alive != bridge.control_ok:
+                    log(f"[health] control {bridge.control_ok} -> {alive}")
+                    bridge.control_ok = alive
+                    bridge.control_since = now if alive else 0.0
+                    bridge.had_tunnel = False
+                    bridge.last_renew_time = 0.0
+                    if not alive:
+                        log("[publish] withdrawing advert while control port is closed")
+                        bridge.bootstrap_retry = 0.0
+                        bridge.recovery_renew_due = 0.0
+                    else:
+                        bridge.lookback = POLL_LOOKBACK_MAX
+                        bridge.bootstrap_tunnel()
+                        if not bridge.had_tunnel:
+                            bridge.recovery_renew_due = time.time() + RECOVERY_RENEW_DELAY
+
+            if not bridge.control_ok:
+                continue
+            if bridge.publisher is None or bridge.publisher.poll() is not None:
                 bridge.publish()
+                continue
+            if bridge.bootstrap_retry and now >= bridge.bootstrap_retry:
+                bridge.bootstrap_tunnel()
 
             # remotepairingd gives no signal when a control channel dies while
             # the TCP control port still answers, so probe_control() alone
@@ -533,18 +712,19 @@ async def main() -> int:
             quiet = now - bridge.last_tunnel_activity > TUNNEL_QUIET_TTL
             retry_due = bool(bridge.last_renew_time) and \
                 now - bridge.last_renew_time > RENEW_RETRY
+            recovery_due = bridge.recovery_renew_due and now >= bridge.recovery_renew_due
             stale = (not bridge.ever_tunnel and bridge.control_since
                      and now - bridge.control_since > IDLE_RENEW_TTL
                      and (not bridge.last_renew_time or retry_due))
-            if (not bridge.stopping and bridge.publisher is not None
-                    and bridge.publisher.poll() is None
-                    and ((bridge.had_tunnel and quiet) or retry_due or stale)):
-                bridge.last_tunnel_activity = now
+            if (bridge.had_tunnel and quiet) or retry_due or recovery_due or stale:
                 bridge.last_renew_time = now
+                bridge.recovery_renew_due = 0.0
                 if bridge.had_tunnel:
                     reason = f"no tunnel endpoint for {TUNNEL_QUIET_TTL:.0f}s"
                 elif retry_due:
                     reason = f"no recovery {RENEW_RETRY:.0f}s after renew"
+                elif recovery_due:
+                    reason = "no new tunnel endpoint after control recovered"
                 else:
                     reason = f"no tunnel endpoint {IDLE_RENEW_TTL:.0f}s after " \
                         "control came up"
@@ -552,52 +732,6 @@ async def main() -> int:
                 bridge.renew_advert()
                 bridge.had_tunnel = False
 
-            if now >= bridge.poll_due:
-                alive = probe_control()
-                if alive != bridge.control_ok:
-                    log(f"[health] control {bridge.control_ok} -> {alive}")
-                    bridge.control_ok = alive
-                    bridge.control_since = now if alive else 0.0
-                    bridge.lookback = POLL_LOOKBACK_MAX
-                    if alive:
-                        # Phone just became reachable: the record has been up
-                        # the whole time, so arm a short discovery wake-up in
-                        # case remotepairingd does not reconnect on its own.
-                        bridge.recovery_renew_due = now + RECOVERY_RENEW_DELAY
-
-            # The phone came back but no tunnel endpoint appeared: renew the
-            # advert once so remotepairingd sees a fresh browse event instead
-            # of waiting out IDLE_RENEW_TTL.
-            if (bridge.recovery_renew_due and now >= bridge.recovery_renew_due
-                    and not bridge.stopping
-                    and bridge.publisher is not None
-                    and bridge.publisher.poll() is None):
-                bridge.recovery_renew_due = 0.0
-                bridge.last_renew_time = now
-                log("[health] no endpoint after phone recovery; "
-                    "renewing advert")
-                bridge.renew_advert()
-                if not alive:
-                    # `log show` endpoint sweep + relays need a live control
-                    # channel; probing only while the phone is unreachable
-                    # burns CPU for ports that cannot be re-negotiated. Probe
-                    # less often, too.
-                    bridge.poll_due = now + POLL_DOWN_INTERVAL
-                    if not any(p != CONTROL_PORT for p in bridge.last_seen):
-                        bridge.sweep_tunnel_bands()
-                elif bridge.control_ok:
-                    bridge.poll_due = now + POLL_INTERVAL
-                    # Control channel is up: a warmup port whose socat has
-                    # died is stale, not a reason to re-sweep the bands.
-                    bridge.reap_dead()
-                if bridge.bootstrap_retry and now >= bridge.bootstrap_retry:
-                    bridge.bootstrap_retry = 0.0
-                    found = bridge.poll_endpoints()
-                    if found:
-                        bridge.up(found[-1])
-                        log(f"[bootstrap] late endpoint {found[-1]}")
-                    else:
-                        bridge.bootstrap_retry = now + BOOTSTRAP_RETRY
     finally:
         for task in tasks:
             task.cancel()
