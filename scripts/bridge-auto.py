@@ -236,6 +236,28 @@ def _paired_instances(history: str) -> list[str]:
     return list(dict.fromkeys(value.upper() for value in reversed(matches)))
 
 
+def _discover_paired_instances(visible_instances: set[str]) -> list[str]:
+    association = f"to identity associated with udid {DEVICE_UDID}"
+    predicate = f'process == "remotepairingd" AND eventMessage CONTAINS[c] "{association}"'
+    log_args = ["/usr/bin/log", "show", "--style", "compact", "--predicate", predicate]
+    for source, window in (("helper", "10m"), ("local", "2h"), ("helper", "2h"), ("local", "3d")):
+        command = [*log_args, "--last", window]
+        try:
+            if source == "helper":
+                history = _helper_output(shlex.join(command))
+            else:
+                history = subprocess.check_output(
+                    command, text=True, errors="replace", stderr=subprocess.DEVNULL, timeout=12,
+                )
+        except (OSError, subprocess.SubprocessError) as error:
+            log(f"[discovery] {source} pairing history ({window}) failed ({type(error).__name__})")
+            continue
+        instances = [instance for instance in _paired_instances(history) if instance in visible_instances]
+        if instances:
+            return instances
+    return []
+
+
 def discover_control() -> ControlEndpoint | None:
     if not BONJOUR_SSH_HOST:
         return None
@@ -251,19 +273,8 @@ def discover_control() -> ControlEndpoint | None:
         }
         if not records:
             return None
-        association = f"to identity associated with udid {DEVICE_UDID}"
-        predicate = f'process == "remotepairingd" AND eventMessage CONTAINS[c] "{association}"'
-        log_args = ["/usr/bin/log", "show", "--style", "compact", "--predicate", predicate]
-        instances = _paired_instances(_helper_output(shlex.join([*log_args, "--last", "10m"])))
-        if not any(instance in records for instance in instances):
-            history = subprocess.run(
-                [*log_args, "--last", "3d"], capture_output=True, text=True, timeout=12,
-            )
-            instances = _paired_instances(history.stdout) if history.returncode == 0 else []
         rejected_ports = set()
-        for instance in instances:
-            if instance not in records:
-                continue
+        for instance in _discover_paired_instances(set(records)):
             port, hostname = records[instance]
             if port in rejected_ports:
                 continue

@@ -227,11 +227,19 @@ class TunnelWatchdogTests(unittest.TestCase):
 
         with mock.patch.object(auto, '_helper_dns', side_effect=[zone, record]), \
              mock.patch.object(auto, '_helper_output', return_value=''), \
-             mock.patch.object(auto.subprocess, 'run', return_value=mock.Mock(
-                 returncode=0, stdout=history)) as local_log, \
+             mock.patch.object(auto.subprocess, 'check_output', return_value=history) as local_log, \
              mock.patch.object(auto, 'probe_control', return_value=True):
             self.assertEqual(auto.discover_control(), endpoint)
-        self.assertIn('3d', local_log.call_args.args[0])
+        self.assertEqual(local_log.call_args.args[0][-2:], ['--last', '2h'])
+
+        timeout = subprocess.TimeoutExpired('log show', 12)
+        with mock.patch.object(auto, '_helper_dns', side_effect=[zone, record]), \
+             mock.patch.object(auto, '_helper_output', side_effect=[timeout, history]) as helper_log, \
+             mock.patch.object(auto.subprocess, 'check_output', side_effect=timeout) as local_log, \
+             mock.patch.object(auto, 'probe_control', return_value=True):
+            self.assertEqual(auto.discover_control(), endpoint)
+        local_log.assert_called_once()
+        self.assertTrue(helper_log.call_args.args[0].endswith('--last 2h'))
 
     def test_prefetched_tunnel_extends_the_next_port_window(self):
         auto = self._load_auto(PREFETCH='2')
