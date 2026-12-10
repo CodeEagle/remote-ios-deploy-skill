@@ -106,6 +106,7 @@ class Bridge:
         # so the prefetch window survives idle reaping until the whole session
         # goes quiet; otherwise a resumed drift would hit a cold window.
         self.last_real = 0.0
+        self.last_real_port = None
         self.prefetched = set()
         self.publisher = None
         self.stopping = False
@@ -135,6 +136,7 @@ class Bridge:
             self.prefetched.add(port)
         elif port != self.control:
             self.last_real = now
+            self.last_real_port = port
             for nxt in range(port + 1, port + 1 + self.data['prefetch']):
                 self.up(nxt, warmup=True)
 
@@ -206,8 +208,12 @@ class Bridge:
             await asyncio.sleep(self.data['clean_interval'])
             busy = await self._busy_ports()
             now = time.time()
+            protected = (
+                range(self.last_real_port + 1, min(65535, self.last_real_port + self.data['prefetch']) + 1)
+                if self.last_real_port is not None else range(0)
+            )
             for port in list(self.last_seen):
-                if port == self.control or port in busy:
+                if port == self.control or port in busy or port in protected:
                     continue
                 base = self.last_real if port in self.prefetched else self.last_seen.get(port, now)
                 if now - base > self.data['idle_ttl']:

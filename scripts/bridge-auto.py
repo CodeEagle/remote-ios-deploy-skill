@@ -312,6 +312,7 @@ class Bridge:
         self.relays: dict[tuple[int, str], subprocess.Popen] = {}
         self.last_seen: dict[int, float] = {}
         self.last_real = 0.0
+        self.last_real_port: int | None = None
         self.prefetched: set[int] = set()
         self.publisher: subprocess.Popen | None = None
         self.log_proc: asyncio.subprocess.Process | None = None
@@ -337,6 +338,7 @@ class Bridge:
             # Old control and data sockets can keep the previous RSD tunnel alive.
             for port in list(self.last_seen):
                 self.down(port)
+        self.last_real_port = None
         self.control = endpoint
         self.up(endpoint.port)
 
@@ -398,8 +400,15 @@ class Bridge:
         if not warmup and port != self.control.port:
             self.prefetched.discard(port)
             self.last_real = now
+            self.last_real_port = port
             for nxt in range(port + 1, port + 1 + PREFETCH):
                 self.up(nxt, warmup=True)
+
+    def _active_prefetch_window(self) -> range:
+        """Keep the active drift frontier warm while the control port is up."""
+        if not self.control_ok or self.last_real_port is None:
+            return range(0)
+        return range(self.last_real_port + 1, min(MAX_PORT, self.last_real_port + PREFETCH) + 1)
 
     def _clear_orphan_listeners(self, port: int) -> None:
         """Kill socat listeners left behind by a crashed or SIGKILLed bridge.
@@ -577,8 +586,9 @@ class Bridge:
             await asyncio.sleep(CLEAN_INTERVAL)
             busy = await self._busy_ports()
             now = time.time()
+            protected = self._active_prefetch_window()
             for port in list(self.last_seen):
-                if port == self.control.port or port in busy:
+                if port == self.control.port or port in busy or port in protected:
                     continue
                 base = self.last_seen[port]
                 if port in self.prefetched:
@@ -745,6 +755,9 @@ async def main() -> int:
                 log(f"[health] {reason}; renewing advert")
                 bridge.renew_advert()
                 bridge.had_tunnel = False
+                if bridge.publisher is None and not bridge.stopping:
+                    await asyncio.sleep(0.5)
+                    bridge.publish()
 
     finally:
         for task in tasks:

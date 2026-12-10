@@ -682,3 +682,74 @@ class TunnelWatchdogTests(unittest.TestCase):
             stdout=auto.asyncio.subprocess.PIPE, stderr=auto.asyncio.subprocess.DEVNULL,
         )
         self.assertEqual(busy, {49152, 62568})
+
+    def test_cleanup_keeps_active_prefetch_frontier_while_online(self):
+        auto = self._load_auto(PREFETCH='2', IDLE_TTL='600')
+        br = auto.Bridge()
+        br.control_ok = True
+        br.last_real = 100.0
+        br.last_real_port = 62575
+        br.last_seen = {49800: 100.0, 62575: 100.0, 62576: 100.0, 62577: 100.0, 62578: 100.0}
+        br.prefetched = {49800, 62576, 62577, 62578}
+
+        async def busy_ports():
+            br.stopping = True
+            return set()
+
+        with mock.patch.object(auto.time, 'time', return_value=1000.0), \
+             mock.patch.object(auto.asyncio, 'sleep', new_callable=mock.AsyncMock), \
+             mock.patch.object(br, '_busy_ports', side_effect=busy_ports), \
+             mock.patch.object(br, 'down') as down:
+            asyncio.run(br.cleanup_loop())
+        self.assertEqual(down.call_args_list, [mock.call(49800), mock.call(62575), mock.call(62578)])
+
+        br.stopping = False
+        br.control_ok = False
+        with mock.patch.object(auto.time, 'time', return_value=1000.0), \
+             mock.patch.object(auto.asyncio, 'sleep', new_callable=mock.AsyncMock), \
+             mock.patch.object(br, '_busy_ports', side_effect=busy_ports), \
+             mock.patch.object(br, 'down') as down_offline:
+            asyncio.run(br.cleanup_loop())
+        self.assertEqual(
+            down_offline.call_args_list,
+            [mock.call(49800), mock.call(62575), mock.call(62576), mock.call(62577), mock.call(62578)],
+        )
+
+    def test_renew_advert_republishes_promptly_when_publisher_cleared(self):
+        auto = self._load_auto()
+        auto.TUNNEL_QUIET_TTL = 300.0
+        br = auto.Bridge()
+        br.had_tunnel = True
+        br.last_tunnel_activity = 1000.0
+
+        def clear_publisher():
+            br.publisher = None
+
+        with mock.patch.object(auto, 'Bridge', return_value=br), \
+             mock.patch.object(auto.shutil, 'which', return_value='/mock/tool'), \
+             mock.patch.object(auto, 'probe_control', return_value=True), \
+             mock.patch.object(auto.time, 'time', mock.Mock(side_effect=[1000.0, 1301.0, 1301.0, 1301.0])), \
+             mock.patch.object(auto.asyncio, 'sleep', new_callable=mock.AsyncMock,
+                               side_effect=[None, None, None]) as sleep, \
+             mock.patch.object(br, 'up'), \
+             mock.patch.object(br, 'reap_dead'), \
+             mock.patch.object(br, 'poll_endpoints', return_value=[]), \
+             mock.patch.object(br, 'sweep_tunnel_bands'), \
+             mock.patch.object(br, '_terminate'), \
+             mock.patch.object(br, 'publish', side_effect=lambda: setattr(br, 'publisher', mock.Mock(poll=mock.Mock(return_value=None)))) as publish, \
+             mock.patch.object(br, 'renew_advert', side_effect=clear_publisher), \
+             mock.patch.object(br, 'watch', new_callable=mock.AsyncMock), \
+             mock.patch.object(br, 'cleanup_loop', new_callable=mock.AsyncMock):
+            # Stop on the next health tick after republish
+            async def sleep_impl(delay):
+                if delay == auto.HEALTH_INTERVAL and publish.call_count >= 2:
+                    br.stopping = True
+            sleep.side_effect = sleep_impl
+            br.poll_due = float('inf')
+            async def run():
+                loop = asyncio.get_running_loop()
+                with mock.patch.object(loop, 'add_signal_handler'):
+                    return await auto.main()
+            self.assertEqual(asyncio.run(run()), 0)
+        self.assertEqual(publish.call_count, 2)
+        sleep.assert_any_call(0.5)
