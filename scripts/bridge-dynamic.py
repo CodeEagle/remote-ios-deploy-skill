@@ -187,15 +187,17 @@ class Bridge:
 
     async def _busy_ports(self):
         proc = await asyncio.create_subprocess_exec(
-            'lsof', '-nP', '-iTCP', '-sTCP:ESTABLISHED',
+            'netstat', '-anW', '-p', 'tcp',
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
         assert proc.stdout
-        local_re = re.compile(rf'{re.escape(self.data["LOCAL_IP"])}:(\d+)->')
+        local_re = re.compile(rf'^{re.escape(self.data["LOCAL_IP"])}(?:%[A-Za-z0-9]+)?\.(\d+)$')
         result = set()
         async for raw in proc.stdout:
-            match = local_re.search(raw.decode('utf-8', 'replace'))
-            if match:
-                result.add(int(match.group(1)))
+            parts = raw.decode('utf-8', 'replace').split()
+            if len(parts) >= 6 and parts[5] == 'ESTABLISHED':
+                match = local_re.match(parts[3])
+                if match:
+                    result.add(int(match.group(1)))
         await proc.wait()
         return result
 

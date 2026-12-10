@@ -174,7 +174,7 @@ if BONJOUR_SSH_HOST and not re.fullmatch(r"[0-9A-Fa-f-]{20,40}", DEVICE_UDID or 
     raise SystemExit("BONJOUR_SSH_HOST requires a valid DEVICE_UDID")
 
 ENDPOINT_RE = re.compile(re.escape(LOCAL_IP) + r"(?:%[A-Za-z0-9]+)?:(\d+)")
-LOCAL_PORT_RE = re.compile(re.escape(LOCAL_IP) + r":(\d+)->")
+LOCAL_PORT_RE = re.compile(rf"^{re.escape(LOCAL_IP)}(?:%[A-Za-z0-9]+)?\.(\d+)$")
 
 
 def relay_command(port: int, protocol: str) -> list[str]:
@@ -412,30 +412,21 @@ class Bridge:
         """
         try:
             out = subprocess.run(
-                ["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN"],
-                capture_output=True, text=True, timeout=15).stdout
-            out += subprocess.run(
-                ["lsof", "-nP", f"-iUDP:{port}"],
-                capture_output=True, text=True, timeout=15).stdout
+                ["ps", "-eo", "pid=,ppid=,command="],
+                capture_output=True, text=True, timeout=10).stdout
         except (OSError, subprocess.SubprocessError):
             return
-        for line in out.splitlines()[1:]:
-            parts = line.split()
-            if len(parts) < 2 or not parts[1].isdigit():
+        listener_re = re.compile(rf"(?:TCP|UDP)[46]?-LISTEN:{port}(?:,|\s|$)")
+        self_pid = os.getpid()
+        for line in out.splitlines():
+            parts = line.split(None, 2)
+            if len(parts) < 3 or not parts[0].isdigit():
                 continue
-            pid = int(parts[1])
-            if pid == os.getpid():
+            pid = int(parts[0])
+            ppid, cmd = parts[1], parts[2]
+            if pid == self_pid or ppid != "1":
                 continue
-            try:
-                cmd = subprocess.run(
-                    ["ps", "-o", "command=", "-p", str(pid)],
-                    capture_output=True, text=True, timeout=10).stdout
-                ppid = subprocess.run(
-                    ["ps", "-o", "ppid=", "-p", str(pid)],
-                    capture_output=True, text=True, timeout=10).stdout.strip()
-            except (OSError, subprocess.SubprocessError):
-                continue
-            if PHONE not in cmd or ppid != "1":
+            if PHONE not in cmd or not listener_re.search(cmd):
                 continue
             for sig in (signal.SIGTERM, signal.SIGKILL):
                 try:
@@ -568,14 +559,16 @@ class Bridge:
 
     async def _busy_ports(self) -> set[int]:
         proc = await asyncio.create_subprocess_exec(
-            "lsof", "-nP", "-iTCP", "-sTCP:ESTABLISHED",
+            "netstat", "-anW", "-p", "tcp",
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
         assert proc.stdout
         result: set[int] = set()
         async for raw in proc.stdout:
-            match = LOCAL_PORT_RE.search(raw.decode("utf-8", "replace"))
-            if match:
-                result.add(int(match.group(1)))
+            parts = raw.decode("utf-8", "replace").split()
+            if len(parts) >= 6 and parts[5] == "ESTABLISHED":
+                match = LOCAL_PORT_RE.match(parts[3])
+                if match:
+                    result.add(int(match.group(1)))
         await proc.wait()
         return result
 
@@ -623,7 +616,7 @@ def _resolve_log_path() -> None:
 
 
 async def main() -> int:
-    for tool in ("socat", "dns-sd", "log", "lsof"):
+    for tool in ("socat", "dns-sd", "log", "netstat", "ps"):
         if not shutil.which(tool):
             print(f"Missing tool: {tool}", file=sys.stderr)
             return 1
@@ -633,7 +626,17 @@ async def main() -> int:
     for sig in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(sig, bridge.stop)
 
-    bridge.control_ok = await asyncio.to_thread(probe_control, bridge.control.port)
+    # The control port can still answer after the phone rotates its Bonjour TXT.
+    # Verify the current paired record before publishing the saved identity.
+    endpoint = await asyncio.to_thread(discover_control) if BONJOUR_SSH_HOST else None
+    if bridge.stopping:
+        return 0
+    if endpoint is not None:
+        bridge.control = endpoint
+        bridge.control_ok = True
+        log(f"[discovery] verified startup Bonjour record on port {endpoint.port}")
+    else:
+        bridge.control_ok = await asyncio.to_thread(probe_control, bridge.control.port)
     if bridge.stopping:
         return 0
     bridge.control_since = time.time() if bridge.control_ok else 0.0

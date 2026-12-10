@@ -538,6 +538,31 @@ class TunnelWatchdogTests(unittest.TestCase):
         self.assertEqual(publish.call_count, 2)
         self.assertEqual(renew.call_count, 2)
 
+    def test_startup_uses_current_bonjour_identity_with_a_reachable_saved_port(self):
+        auto = self._load_auto(BONJOUR_SSH_HOST='trusted-mac', DEVICE_UDID='00000000-0123456789ABCDEF')
+        br = auto.Bridge()
+        endpoint = br.control._replace(instance='fresh-instance', auth_tag='fresh-tag')
+        probe = mock.Mock(return_value=True)
+        with mock.patch.object(auto, 'discover_control', return_value=endpoint) as discover:
+            _, up, _, publish = self._run_health(auto, br, [], probe=probe)
+        discover.assert_called_once_with()
+        probe.assert_not_called()
+        up.assert_called_once_with(endpoint.port)
+        publish.assert_called_once_with()
+        self.assertEqual(br.control, endpoint)
+
+    def test_startup_uses_saved_config_if_discovery_is_unavailable(self):
+        auto = self._load_auto(BONJOUR_SSH_HOST='trusted-mac', DEVICE_UDID='00000000-0123456789ABCDEF')
+        br = auto.Bridge()
+        endpoint = br.control
+        probe = mock.Mock(return_value=True)
+        with mock.patch.object(auto, 'discover_control', return_value=None):
+            _, up, _, publish = self._run_health(auto, br, [], probe=probe)
+        probe.assert_called_once_with(endpoint.port)
+        up.assert_called_once_with(endpoint.port)
+        publish.assert_called_once_with()
+        self.assertEqual(br.control, endpoint)
+
     def test_health_switches_control_and_republishes_when_port_changes(self):
         auto = self._load_auto(CONTROL_PORT='50645')
         br = auto.Bridge()
@@ -605,3 +630,55 @@ class TunnelWatchdogTests(unittest.TestCase):
                 command.assert_called_once_with(port, dead_protocol)
                 spawn.assert_called_once_with(['mock-relay'])
                 terminate.assert_not_called()
+
+    def test_clear_orphan_listeners_reclaims_only_orphaned_port_relays_via_ps(self):
+        auto = self._load_auto()
+        br = auto.Bridge()
+        ps_output = "\n".join([
+            f" 1001     1 /opt/homebrew/bin/socat TCP4-LISTEN:52004,bind=127.0.0.1,reuseaddr,fork TCP:[{auto.PHONE}]:52004,connect-timeout=5",
+            f" 1002     1 /opt/homebrew/bin/socat UDP4-LISTEN:52004,bind=127.0.0.1,reuseaddr,fork UDP:[{auto.PHONE}]:52004",
+            f" 1003 43305 /opt/homebrew/bin/socat TCP4-LISTEN:52004,bind=127.0.0.1,reuseaddr,fork TCP:[{auto.PHONE}]:52004,connect-timeout=5",
+            f" 1004     1 /opt/homebrew/bin/socat TCP4-LISTEN:52005,bind=127.0.0.1,reuseaddr,fork TCP:[{auto.PHONE}]:52005,connect-timeout=5",
+            " 1005     1 /opt/homebrew/bin/socat TCP4-LISTEN:52004,bind=127.0.0.1,reuseaddr,fork TCP:[fd00:dead:beef::2]:52004,connect-timeout=5",
+        ])
+
+        def fake_run(cmd, **kwargs):
+            if cmd[:2] == ["ps", "-eo"]:
+                return mock.Mock(returncode=0, stdout=ps_output)
+            if cmd[:2] == ["ps", "-p"]:
+                return mock.Mock(returncode=1, stdout="")
+            raise AssertionError(f"unexpected command: {cmd}")
+
+        with mock.patch.object(auto.subprocess, "run", side_effect=fake_run), \
+             mock.patch.object(auto.os, "kill") as kill:
+            br._clear_orphan_listeners(52004)
+        self.assertEqual(kill.call_args_list, [
+            mock.call(1001, auto.signal.SIGTERM),
+            mock.call(1002, auto.signal.SIGTERM),
+        ])
+
+    def test_busy_ports_parses_netstat_established_entries(self):
+        auto = self._load_auto(LOCAL_IP="192.168.10.217")
+        br = auto.Bridge()
+        lines = [
+            b"Active Internet connections (including servers)\n",
+            b"Proto Recv-Q Send-Q  Local Address          Foreign Address        (state)\n",
+            b"tcp4       0      0  192.168.10.217.62568   *.*                    LISTEN\n",
+            b"tcp4       0      0  192.168.10.217.49152   192.168.10.217.59572   ESTABLISHED\n",
+            b"tcp4       0      0  192.168.10.217.62568   192.168.10.217.59573   ESTABLISHED\n",
+            b"tcp4       0      0  192.168.6.141.62569    192.168.6.1.443        ESTABLISHED\n",
+        ]
+
+        async def line_iter():
+            for line in lines:
+                yield line
+
+        proc = mock.Mock(stdout=line_iter(), wait=mock.AsyncMock(return_value=0))
+        with mock.patch.object(auto.asyncio, "create_subprocess_exec",
+                               new_callable=mock.AsyncMock, return_value=proc) as create_proc:
+            busy = asyncio.run(br._busy_ports())
+        create_proc.assert_called_once_with(
+            "netstat", "-anW", "-p", "tcp",
+            stdout=auto.asyncio.subprocess.PIPE, stderr=auto.asyncio.subprocess.DEVNULL,
+        )
+        self.assertEqual(busy, {49152, 62568})
